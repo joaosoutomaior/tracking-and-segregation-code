@@ -1,0 +1,7 @@
+outcome,no-tracking model,tracking model,difference,benchmark
+dissimilarity (school),0.451,0.409,-0.042,0.059
+dissimilarity (track),0.451,0.506,0.055,0.154
+dissimilarity (weighted),0.451,0.481,0.031,0.13
+isolation (school),0.404,0.388,-0.015,0.273
+isolation (track),0.404,0.434,0.03,0.294
+isolation (weighted),0.404,0.423,0.019,0.289

@@ -1,0 +1,4 @@
+example,school_dissimilarity,black_classroom_isolation
+1: no tracking,0.67,0.5
+"2: tracking, similar achievement composition",0,0.33
+"3: tracking, achievement-based sorting",0.46,0.53

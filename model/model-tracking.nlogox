@@ -1,0 +1,2932 @@
+<?xml version="1.0" encoding="utf-8"?>
+<model version="NetLogo 7.0.4" snapToGrid="true">
+  <code><![CDATA[;==============================================================
+;                          MODEL
+;==============================================================
+;     Within-school tracking, school choice, and segregation
+;     dynamics: an extension of Schelling-type models
+;
+;           Joao M. Souto-Maior, Stanford University
+;                Last updated on December 2026
+
+;==================================================================
+;                         CITATION
+;==================================================================
+; TBA: paper accepted at American Behavioral Scientist
+
+;==================================================================
+;                       LICENSE DETAILS
+;==================================================================
+; Copyright © 2026 João M. Souto-Maior
+; This NetLogo model is licensed under the Creative Commons
+; Attribution–NonCommercial 4.0 International License (CC BY-NC 4.0).
+
+;==================================================================
+;                          NOTATION
+;==================================================================
+; Parameters set in the interface use the symbols of the paper
+; (see Table 1 and Table S1):
+;
+;   beta    regime: no-tracking, tracking, or tracking with an
+;           advanced-track share that varies across schools
+;   J       number of schools (must be a perfect square)
+;   N       number of agents
+;   S_b     share of Black agents
+;   V       vacancy rate
+;   y       advanced-track share (y_sd: standard deviation across
+;           schools, used only when y varies across schools)
+;   delta   Black-White gap in prior achievement
+;   alpha   weight on racial preference versus distance
+;   theta   inbreeding homophily
+;   T       satisfaction threshold
+;   lambda  weight on track-level versus school-level contact
+;   nu      information about track composition in other schools
+;   kappa   achievement preference relative to racial preference
+;   omega   weight on the track level in the weighted outcomes
+;           (measurement only: it does not affect behavior)
+
+;==================================================================
+;                        MAIN VARIABLES
+;==================================================================
+
+globals [
+  ;============================ district
+  n-black                    ; N_b
+  n-white                    ; N_w
+  n-vacant                   ; number of vacant seats
+  mean-achievement           ; district mean of prior achievement
+  gamma                      ; achievement premium (Equation 8)
+
+  ;============================ outcomes: dissimilarity (Equation 9)
+  D_school
+  D_track
+  D_weighted
+
+  ;============================ outcomes: Black isolation (Equation 10)
+  I_b_school
+  I_b_track
+  I_b_weighted
+
+  ;============================ outcomes within achievement groups
+  ; top = district-wide top 20% of prior achievement; rest = other 80%
+  D_school_top
+  D_track_top
+  I_b_school_top
+  I_b_track_top
+  D_school_rest
+  D_track_rest
+  I_b_school_rest
+  I_b_track_rest
+
+  ;============================ convergence
+  dissimilarity-history
+  convergence-tick
+  convergence-type           ; full-equilibrium, quasi-equilibrium, or max-iterations
+]
+
+turtles-own [
+  race                       ; r_i
+  prior-achievement          ; a_i
+  high-achiever?             ; district-wide top 20% of prior achievement
+  residence                  ; catchment zone (the patch of the initial school)
+  residence-x                ; continuous residential location
+  residence-y
+  track                      ; track_ij: "advanced" or "regular"
+  current-utility            ; u_ij
+  satisfied?
+]
+
+patches-own [
+  ;============================ capacity
+  school-capacity            ; n_j^max
+  school-initial-enrollment
+  school-advanced-share      ; y_j
+  school-advanced-capacity
+
+  ;============================ enrollment and composition
+  school-n                   ; n_j
+  school-n-black
+  school-n-white
+  school-share-black         ; s_j for Black agents
+  school-share-white         ; s_j for White agents
+  school-dissimilarity       ; contribution of the school to D_school
+
+  ;============================ composition of each track (s_ij)
+  advanced-share-black
+  advanced-share-white
+  regular-share-black
+  regular-share-white
+  own-track-contact-black    ; same-race share in the own track, average Black student
+
+  ;============================ achievement
+  school-mean-achievement
+  advanced-mean-achievement
+  regular-mean-achievement
+  advanced-cutoff            ; achievement of the marginal advanced student
+]
+
+;=========================================================
+;                    SET UP ENVIRONMENT
+;=========================================================
+
+to setup
+  clear-all
+
+  ;============================ convergence trackers
+  set dissimilarity-history []
+  set convergence-tick -1
+  set convergence-type "none"
+
+  ;============================ one patch per school, on a torus
+  if sqrt J != floor (sqrt J) [
+    user-message "ERROR: J must be a perfect square (e.g., 9, 16, 25)"
+    stop
+  ]
+  resize-world 0 (sqrt J - 1) 0 (sqrt J - 1)
+  reset-ticks                ; after resize-world, which clears the tick counter
+  set-patch-size 75
+
+  ;============================ district composition
+  set n-black N * S_b
+  set n-white N - n-black
+  set n-vacant floor (N * V)
+
+  create-agents
+  set-achievement-premium
+  create-schools
+
+  ;============================ initial enrollment
+  assign-to-catchment-schools
+  assign-tracks
+  ask patches [ update-school ]
+  update-outcomes
+  evaluate-current-schools
+end
+
+;=========================================================
+;                  CREATE AGENTS
+;=========================================================
+
+to create-agents
+  create-turtles n-white [
+    set size 1
+    set color orange
+    set race "White"
+    set prior-achievement random-normal 0 1
+  ]
+  create-turtles n-black [
+    set size 1
+    set color blue
+    set race "Black"
+    set prior-achievement random-normal delta 1
+  ]
+end
+
+;=========================================================
+;          ACHIEVEMENT GROUPS AND ACHIEVEMENT PREMIUM
+;=========================================================
+
+to set-achievement-premium
+  let sorted-achievement sort [prior-achievement] of turtles
+  let n-agents count turtles
+
+  ;============================ district-wide top 20% (used to disaggregate the outcomes)
+  let top-cutoff item (floor (0.8 * n-agents)) sorted-achievement
+  ask turtles [
+    set high-achiever? (prior-achievement >= top-cutoff)
+  ]
+  set mean-achievement mean [prior-achievement] of turtles
+
+  ;============================ achievement premium, gamma (Equation 8)
+  ; numerator: log-utility payoff, for a Black agent, of moving from the
+  ; district composition to the ideal composition
+  let phi-b (theta * (1 - S_b) + S_b)
+  let p-b (S_b * (1 - S_b + (2 * phi-b - 1))) / (phi-b * phi-b)
+  let composition-stake (alpha * (0 - ln p-b))
+  ; denominator: perceived advanced-regular achievement gap at initialization
+  let n-regular floor ((1 - y) * n-agents)
+  let achievement-gap (lambda * ((mean sublist sorted-achievement n-regular n-agents) - (mean sublist sorted-achievement 0 n-regular)))
+  set gamma ifelse-value (achievement-gap > 0) [kappa * composition-stake / achievement-gap] [0]
+end
+
+;=========================================================
+;                  CREATE SCHOOLS
+;=========================================================
+
+to create-schools
+  ask patches [
+    set school-capacity floor ((N + n-vacant) / J)
+    set school-initial-enrollment floor (N / J)
+
+    ;============================ share of seats in the advanced track
+    if beta = "no-tracking" [
+      set school-advanced-share 0
+    ]
+    if beta = "tracking" [
+      set school-advanced-share y
+    ]
+    if beta = "tracking (heterogeneous y)" [
+      set school-advanced-share random-normal y y_sd
+      set school-advanced-share max (list 0 school-advanced-share)
+      set school-advanced-share min (list 1 school-advanced-share)
+    ]
+    set school-advanced-capacity floor (school-capacity * school-advanced-share)
+  ]
+end
+
+;=========================================================
+;               INITIAL ENROLLMENT
+;=========================================================
+
+to assign-to-catchment-schools
+  ;============================ list with one entry per initial seat, shuffled
+  let seats []
+  ask patches [
+    repeat school-initial-enrollment [
+      set seats lput self seats
+    ]
+  ]
+  set seats shuffle seats
+
+  ;============================ each agent lives in, and enrolls in, the zone it draws
+  let i 0
+  ask turtles [
+    if i < length seats [
+      move-to item i seats
+      set residence patch-here
+      set residence-x ([pxcor] of patch-here) - 0.5 + random-float 1.0
+      set residence-y ([pycor] of patch-here) - 0.5 + random-float 1.0
+      set i i + 1
+    ]
+  ]
+end
+
+;=========================================================
+;                    GO PROCEDURES
+;=========================================================
+
+to go
+  evaluate-current-schools
+  set dissimilarity-history lput D_school dissimilarity-history
+
+  ;============================ stopping rules
+  if all? turtles [satisfied?] [
+    set convergence-tick ticks
+    set convergence-type "full-equilibrium"
+    stop
+  ]
+  if quasi-equilibrium? [
+    set convergence-tick ticks
+    set convergence-type "quasi-equilibrium"
+    stop
+  ]
+  if ticks >= 500 [
+    set convergence-tick ticks
+    set convergence-type "max-iterations"
+    stop
+  ]
+
+  ;============================ one round of school choice
+  tick
+  move-agents
+  assign-tracks
+  ask patches [ update-school ]
+  update-outcomes
+end
+
+to-report quasi-equilibrium?
+  ; school-level dissimilarity varies by less than 0.001 over the last 30 iterations
+  if length dissimilarity-history < 30 [ report false ]
+  let recent sublist dissimilarity-history (length dissimilarity-history - 30) (length dissimilarity-history)
+  report (max recent - min recent) < 0.001
+end
+
+;=========================================================
+;                       MOVEMENT
+;=========================================================
+
+to evaluate-current-schools
+  ; agents are satisfied if the utility of the current school exceeds T
+  ask turtles [
+    set current-utility utility-of-current-school
+    set satisfied? (current-utility > T)
+  ]
+end
+
+to move-agents
+  ; dissatisfied agents who would be strictly better off elsewhere
+  let potential-movers turtles with [satisfied? = false and has-better-option? = true]
+
+  ; at most 10% of the vacant seats change hands per iteration
+  let n-movers min (list floor (n-vacant * 0.1) (count potential-movers))
+  let movers n-of n-movers potential-movers
+
+  ; agents move one at a time, and the composition of the two schools involved is
+  ; updated after each move; tracks are re-sorted after all moves of the iteration
+  foreach shuffle sort movers [ mover ->
+    let previous-school [patch-here] of mover
+    ask mover [
+      move-to-best-school
+    ]
+    ask previous-school [ update-school ]
+    ask [patch-here] of mover [ update-school ]
+  ]
+end
+
+to-report available-schools
+  ; schools with vacant seats, other than the school the agent attends
+  let current-school patch-here
+  report patches with [self != current-school and school-n < school-capacity]
+end
+
+to-report has-better-option?
+  let options available-schools
+  ifelse any? options [
+    let best-school max-one-of options [utility-for-myself]
+    report utility-of-prospective-school best-school > current-utility
+  ][
+    report false
+  ]
+end
+
+to move-to-best-school
+  let options available-schools
+  if any? options [
+    move-to max-one-of options [utility-for-myself]
+  ]
+end
+
+to-report utility-for-myself
+  ; run by a school: the utility it offers to the agent who is evaluating it
+  let target-school self
+  report [utility-of-prospective-school target-school] of myself
+end
+
+;=========================================================
+;                        UTILITY
+;=========================================================
+
+to-report utility-of-current-school
+  report utility patch-here (contact-at-current-school) (achievement-at-current-school)
+end
+
+to-report utility-of-prospective-school [target-school]
+  report utility target-school (contact-at-prospective-school target-school) (achievement-at-prospective-school target-school)
+end
+
+to-report utility [target-school contact achievement]
+  ; Equation 1: u = p^alpha * d^(1 - alpha) * v
+  report ((racial-preference contact) ^ alpha) * ((nearness target-school) ^ (1 - alpha)) * (achievement-term achievement)
+end
+
+;============================ racial preference (Equations 2 and 3)
+
+to-report racial-preference [contact]
+  let phi ideal-same-race-share
+  report (max (list 0 (contact * (1 - contact + (2 * phi - 1))))) / (phi * phi)
+end
+
+to-report ideal-same-race-share
+  let group-share ifelse-value (race = "Black") [S_b] [1 - S_b]
+  report theta * (1 - group-share) + group-share
+end
+
+;============================ perceived racial contact (Equations 4 and 5)
+
+to-report contact-at-current-school
+  let track-share same-race-share-in-track patch-here
+  let school-share same-race-share-in-school patch-here
+  report lambda * track-share + (1 - lambda) * school-share
+end
+
+to-report contact-at-prospective-school [target-school]
+  ; agents assume they would occupy the type of track they currently occupy
+  let track-share same-race-share-in-track target-school
+  let school-share same-race-share-in-school target-school
+  report lambda * ((1 - nu) * school-share + nu * track-share) + (1 - lambda) * school-share
+end
+
+to-report same-race-share-in-school [target-school]
+  report ifelse-value (race = "Black")
+    [ [school-share-black] of target-school ]
+    [ [school-share-white] of target-school ]
+end
+
+to-report same-race-share-in-track [target-school]
+  ifelse track = "advanced" [
+    report ifelse-value (race = "Black")
+      [ [advanced-share-black] of target-school ]
+      [ [advanced-share-white] of target-school ]
+  ][
+    report ifelse-value (race = "Black")
+      [ [regular-share-black] of target-school ]
+      [ [regular-share-white] of target-school ]
+  ]
+end
+
+;============================ distance (Equation 6)
+
+to-report nearness [target-school]
+  let d-max world-width / sqrt 2
+  report (d-max - distance-from-residence target-school) / d-max
+end
+
+to-report distance-from-residence [target-school]
+  ; Euclidean distance on the torus, from the residence to the center of the school's zone
+  let dx-school abs (residence-x - [pxcor] of target-school)
+  set dx-school min (list dx-school (world-width - dx-school))
+  let dy-school abs (residence-y - [pycor] of target-school)
+  set dy-school min (list dy-school (world-height - dy-school))
+  report sqrt (dx-school * dx-school + dy-school * dy-school)
+end
+
+;============================ peer achievement (Equation 7)
+
+to-report achievement-term [achievement]
+  ; bounded below at 0.01 so that utility is never negative
+  report max (list 0.01 (1 + gamma * (achievement - mean-achievement)))
+end
+
+to-report achievement-at-current-school
+  let track-mean mean-achievement-in-track patch-here
+  let school-mean [school-mean-achievement] of patch-here
+  report lambda * track-mean + (1 - lambda) * school-mean
+end
+
+to-report achievement-at-prospective-school [target-school]
+  let track-mean mean-achievement-in-track target-school
+  let school-mean [school-mean-achievement] of target-school
+  report lambda * ((1 - nu) * school-mean + nu * track-mean) + (1 - lambda) * school-mean
+end
+
+to-report mean-achievement-in-track [target-school]
+  report ifelse-value (track = "advanced")
+    [ [advanced-mean-achievement] of target-school ]
+    [ [regular-mean-achievement] of target-school ]
+end
+
+;=========================================================
+;                    TRACK ASSIGNMENT
+;=========================================================
+
+to assign-tracks
+  ask patches [
+    let students turtles-here
+    let top-students max-n-of (min (list school-advanced-capacity (count students))) students [prior-achievement]
+
+    ;============================ re-sort all students: the top students, by prior
+    ; achievement, fill the advanced seats, and everyone else is in the regular track
+    ask students [ set track "regular" ]
+    ask top-students [ set track "advanced" ]
+
+    ;============================ check: advanced enrollment never exceeds the number of seats
+    if count students with [track = "advanced"] > school-advanced-capacity [
+      error "the advanced track has more students than seats"
+    ]
+
+    ;============================ admission cutoff
+    ; full track: achievement of the marginal student; open seats: -9999; no advanced track: 9999
+    ifelse school-advanced-capacity = 0 [
+      set advanced-cutoff 9999
+    ][
+      ifelse count top-students < school-advanced-capacity [
+        set advanced-cutoff -9999
+      ][
+        set advanced-cutoff min [prior-achievement] of top-students
+      ]
+    ]
+  ]
+end
+
+;=========================================================
+;                 SCHOOL COMPOSITION
+;=========================================================
+
+to update-school
+  ; run by a school: enrollment, racial composition, and mean achievement of
+  ; the school and of each track
+  let students turtles-here
+  let advanced-students students with [track = "advanced"]
+  let regular-students students with [track = "regular"]
+
+  ;============================ school
+  set school-n count students
+  set school-n-black count students with [race = "Black"]
+  set school-n-white school-n - school-n-black
+  set school-share-black share-of school-n-black school-n
+  set school-share-white share-of school-n-white school-n
+  set school-mean-achievement mean-achievement-of students 0
+  set school-dissimilarity abs ((share-of school-n-white n-white) - (share-of school-n-black n-black))
+
+  ;============================ tracks (an empty track takes the school's mean achievement)
+  let n-advanced count advanced-students
+  let n-regular count regular-students
+  let n-black-advanced count advanced-students with [race = "Black"]
+  let n-black-regular count regular-students with [race = "Black"]
+  set advanced-share-black share-of n-black-advanced n-advanced
+  set advanced-share-white share-of (n-advanced - n-black-advanced) n-advanced
+  set regular-share-black share-of n-black-regular n-regular
+  set regular-share-white share-of (n-regular - n-black-regular) n-regular
+  set advanced-mean-achievement mean-achievement-of advanced-students school-mean-achievement
+  set regular-mean-achievement mean-achievement-of regular-students school-mean-achievement
+
+  ;============================ share of Black students in the own track, average Black student
+  set own-track-contact-black
+    (share-of n-black-advanced school-n-black) * advanced-share-black
+    + (share-of n-black-regular school-n-black) * regular-share-black
+end
+
+to-report share-of [part total]
+  report ifelse-value (total > 0) [part / total] [0]
+end
+
+to-report mean-achievement-of [students value-if-empty]
+  report ifelse-value (any? students) [mean [prior-achievement] of students] [value-if-empty]
+end
+
+;=========================================================
+;                    OUTCOME MEASURES
+;=========================================================
+
+to update-outcomes
+  set D_school 0.5 * sum [school-dissimilarity] of patches
+
+  ;============================ dissimilarity (Equation 9) and Black isolation (Equation 10)
+  set D_track dissimilarity-across-tracks
+  set D_weighted omega * D_track + (1 - omega) * D_school
+  set I_b_school isolation-in-schools
+  set I_b_track isolation-in-tracks
+  set I_b_weighted omega * I_b_track + (1 - omega) * I_b_school
+
+  ;============================ same outcomes within achievement groups
+  set D_school_top group-dissimilarity-across-schools true
+  set D_track_top group-dissimilarity-across-tracks true
+  set I_b_school_top group-isolation-in-schools true
+  set I_b_track_top group-isolation-in-tracks true
+  set D_school_rest group-dissimilarity-across-schools false
+  set D_track_rest group-dissimilarity-across-tracks false
+  set I_b_school_rest group-isolation-in-schools false
+  set I_b_track_rest group-isolation-in-tracks false
+end
+
+to-report dissimilarity-across-tracks
+  ; each school contributes its two tracks as separate units
+  ifelse n-black > 0 and n-white > 0 [
+    report 0.5 * sum [
+      abs ((count turtles-here with [race = "Black" and track = "regular"]) / n-black
+         - (count turtles-here with [race = "White" and track = "regular"]) / n-white)
+      + abs ((count turtles-here with [race = "Black" and track = "advanced"]) / n-black
+         - (count turtles-here with [race = "White" and track = "advanced"]) / n-white)
+    ] of patches
+  ][
+    report 0
+  ]
+end
+
+to-report isolation-in-schools
+  ifelse n-black > 0 [
+    report sum [(school-n-black / n-black) * school-share-black] of patches
+  ][
+    report 0
+  ]
+end
+
+to-report isolation-in-tracks
+  ifelse n-black > 0 [
+    report sum [(school-n-black / n-black) * own-track-contact-black] of patches
+  ][
+    report 0
+  ]
+end
+
+;=========================================================
+;        OUTCOME MEASURES WITHIN ACHIEVEMENT GROUPS
+;=========================================================
+; top? = true: district-wide top 20%; top? = false: remaining 80%
+; the measures use only the members of the group
+
+to-report group-dissimilarity-across-schools [top?]
+  let group-black count turtles with [race = "Black" and high-achiever? = top?]
+  let group-white count turtles with [race = "White" and high-achiever? = top?]
+  if group-black = 0 or group-white = 0 [ report 0 ]
+  report 0.5 * sum [
+    abs ((count turtles-here with [race = "Black" and high-achiever? = top?]) / group-black
+       - (count turtles-here with [race = "White" and high-achiever? = top?]) / group-white)
+  ] of patches
+end
+
+to-report group-dissimilarity-across-tracks [top?]
+  let group-black count turtles with [race = "Black" and high-achiever? = top?]
+  let group-white count turtles with [race = "White" and high-achiever? = top?]
+  if group-black = 0 or group-white = 0 [ report 0 ]
+  report 0.5 * sum [
+    abs ((count turtles-here with [race = "Black" and high-achiever? = top? and track = "regular"]) / group-black
+       - (count turtles-here with [race = "White" and high-achiever? = top? and track = "regular"]) / group-white)
+    + abs ((count turtles-here with [race = "Black" and high-achiever? = top? and track = "advanced"]) / group-black
+       - (count turtles-here with [race = "White" and high-achiever? = top? and track = "advanced"]) / group-white)
+  ] of patches
+end
+
+to-report group-isolation-in-schools [top?]
+  let group-black count turtles with [race = "Black" and high-achiever? = top?]
+  if group-black = 0 [ report 0 ]
+  report sum [
+    isolation-in-unit (turtles-here with [high-achiever? = top?]) group-black
+  ] of patches
+end
+
+to-report group-isolation-in-tracks [top?]
+  let group-black count turtles with [race = "Black" and high-achiever? = top?]
+  if group-black = 0 [ report 0 ]
+  report sum [
+    isolation-in-unit (turtles-here with [high-achiever? = top? and track = "regular"]) group-black
+    + isolation-in-unit (turtles-here with [high-achiever? = top? and track = "advanced"]) group-black
+  ] of patches
+end
+
+to-report isolation-in-unit [students group-black]
+  let n-unit count students
+  if n-unit = 0 [ report 0 ]
+  let n-unit-black count students with [race = "Black"]
+  report (n-unit-black / group-black) * (n-unit-black / n-unit)
+end
+
+;=========================================================
+;               OUT-OF-CATCHMENT ENROLLMENT
+;=========================================================
+
+to-report share-out-of-catchment
+  report count turtles with [patch-here != residence] / count turtles
+end
+
+to-report share-out-of-catchment-black
+  report count turtles with [race = "Black" and patch-here != residence] / count turtles with [race = "Black"]
+end
+
+to-report share-out-of-catchment-white
+  report count turtles with [race = "White" and patch-here != residence] / count turtles with [race = "White"]
+end
+]]></code>
+  <widgets>
+    <view x="535" wrappingAllowedX="true" y="175" frameRate="30.0" minPycor="0" height="225" showTickCounter="true" patchSize="75.0" fontSize="14" wrappingAllowedY="true" width="225" tickCounterLabel="ticks" maxPycor="2" updateMode="1" maxPxcor="2" minPxcor="0"></view>
+    <button x="45" y="40" height="40" disableUntilTicks="false" forever="false" kind="Observer" width="75" display="setup">setup</button>
+    <button x="125" y="40" height="40" disableUntilTicks="false" forever="false" kind="Observer" width="75" display="go once">go</button>
+    <button x="205" y="40" height="40" disableUntilTicks="false" forever="true" kind="Observer" width="75" display="go">go</button>
+    <chooser x="45" y="90" height="60" variable="beta" current="1" width="480" display="beta">
+      <choice type="string" value="no-tracking"></choice>
+      <choice type="string" value="tracking"></choice>
+      <choice type="string" value="tracking (heterogeneous y)"></choice>
+    </chooser>
+    <slider x="45" step="1" y="160" max="100" width="235" display="J" height="50" min="1" direction="Horizontal" default="9" variable="J"></slider>
+    <slider x="45" step="100" y="215" max="20000" width="235" display="N" height="50" min="0" direction="Horizontal" default="1800" variable="N"></slider>
+    <slider x="45" step="0.01" y="270" max="1" width="235" display="S_b" height="50" min="0" direction="Horizontal" default="0.27" variable="S_b"></slider>
+    <slider x="45" step="0.01" y="325" max="1" width="235" display="V" height="50" min="0" direction="Horizontal" default="0.2" variable="V"></slider>
+    <slider x="45" step="0.01" y="380" max="1" width="235" display="y" height="50" min="0" direction="Horizontal" default="0.17" variable="y"></slider>
+    <slider x="45" step="0.01" y="435" max="1" width="235" display="y_sd" height="50" min="0" direction="Horizontal" default="0.09" variable="y_sd"></slider>
+    <slider x="45" step="0.05" y="490" max="0" width="235" display="delta" height="50" min="-2" direction="Horizontal" default="-0.6" variable="delta"></slider>
+    <slider x="290" step="0.05" y="160" max="1" width="235" display="alpha" height="50" min="0" direction="Horizontal" default="0.7" variable="alpha"></slider>
+    <slider x="290" step="0.05" y="215" max="1" width="235" display="theta" height="50" min="0" direction="Horizontal" default="0.4" variable="theta"></slider>
+    <slider x="290" step="0.01" y="270" max="1" width="235" display="T" height="50" min="0" direction="Horizontal" default="0.74" variable="T"></slider>
+    <slider x="290" step="0.05" y="325" max="1" width="235" display="lambda" height="50" min="0" direction="Horizontal" default="0.75" variable="lambda"></slider>
+    <slider x="290" step="0.05" y="380" max="1" width="235" display="nu" height="50" min="0" direction="Horizontal" default="1" variable="nu"></slider>
+    <slider x="290" step="0.05" y="435" max="2" width="235" display="kappa" height="50" min="0" direction="Horizontal" default="0.5" variable="kappa"></slider>
+    <slider x="290" step="0.05" y="490" max="1" width="235" display="omega" height="50" min="0" direction="Horizontal" default="0.75" variable="omega"></slider>
+    <monitor x="535" precision="3" y="40" height="60" fontSize="11" width="120" display="D_school">D_school</monitor>
+    <monitor x="660" precision="3" y="40" height="60" fontSize="11" width="120" display="D_track">D_track</monitor>
+    <monitor x="785" precision="3" y="40" height="60" fontSize="11" width="120" display="D_weighted">D_weighted</monitor>
+    <monitor x="535" precision="3" y="105" height="60" fontSize="11" width="120" display="I_b_school">I_b_school</monitor>
+    <monitor x="660" precision="3" y="105" height="60" fontSize="11" width="120" display="I_b_track">I_b_track</monitor>
+    <monitor x="785" precision="3" y="105" height="60" fontSize="11" width="120" display="I_b_weighted">I_b_weighted</monitor>
+  </widgets>
+  <info><![CDATA[## WHAT IS IT?
+
+Replication model for the paper "Within-school tracking, school choice, and segregation dynamics: an extension of Schelling-type models" by Joao M. Souto-Maior (*American Behavioral Scientist*). Families in a school district choose schools based on racial composition, distance, and peer achievement. When schools track students by prior achievement, families respond to the composition of tracks as well as schools.
+
+## HOW TO USE IT
+
+Set the parameters, press *setup*, and then press *go*. The default values are the calibrated baseline of the paper. The chooser *beta* turns tracking on and off. The full model description is in the paper and its Online Supplement.
+
+## HOW TO REPLICATE THE PAPER
+
+Each experiment in the BehaviorSpace tab produces the data for one figure or table. Save its table output as "data/simulations/[experiment name].csv", in a data folder located in parallel to the code folder. The random seed of each run is its run number, so the experiments reproduce the runs reported in the paper.
+
+## HOW TO CITE
+
+TBA: paper accepted at *American Behavioral Scientist*.
+]]></info>
+  <turtleShapes>
+    <shape name="default" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="5"></point>
+        <point x="40" y="250"></point>
+        <point x="150" y="205"></point>
+        <point x="260" y="250"></point>
+      </polygon>
+    </shape>
+    <shape name="airplane" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="0"></point>
+        <point x="135" y="15"></point>
+        <point x="120" y="60"></point>
+        <point x="120" y="105"></point>
+        <point x="15" y="165"></point>
+        <point x="15" y="195"></point>
+        <point x="120" y="180"></point>
+        <point x="135" y="240"></point>
+        <point x="105" y="270"></point>
+        <point x="120" y="285"></point>
+        <point x="150" y="270"></point>
+        <point x="180" y="285"></point>
+        <point x="210" y="270"></point>
+        <point x="165" y="240"></point>
+        <point x="180" y="180"></point>
+        <point x="285" y="195"></point>
+        <point x="285" y="165"></point>
+        <point x="180" y="105"></point>
+        <point x="180" y="60"></point>
+        <point x="165" y="15"></point>
+      </polygon>
+    </shape>
+    <shape name="arrow" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="0"></point>
+        <point x="0" y="150"></point>
+        <point x="105" y="150"></point>
+        <point x="105" y="293"></point>
+        <point x="195" y="293"></point>
+        <point x="195" y="150"></point>
+        <point x="300" y="150"></point>
+      </polygon>
+    </shape>
+    <shape name="box" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="285"></point>
+        <point x="285" y="225"></point>
+        <point x="285" y="75"></point>
+        <point x="150" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="135"></point>
+        <point x="15" y="75"></point>
+        <point x="150" y="15"></point>
+        <point x="285" y="75"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="15" y="75"></point>
+        <point x="15" y="225"></point>
+        <point x="150" y="285"></point>
+        <point x="150" y="135"></point>
+      </polygon>
+      <line endX="150" startY="285" marked="false" color="255" endY="135" startX="150"></line>
+      <line endX="15" startY="135" marked="false" color="255" endY="75" startX="150"></line>
+      <line endX="285" startY="135" marked="false" color="255" endY="75" startX="150"></line>
+    </shape>
+    <shape name="bug" rotatable="true" editableColorIndex="0">
+      <circle x="96" y="182" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="110" y="127" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <circle x="110" y="75" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <line endX="80" startY="100" marked="true" color="-1920102913" endY="30" startX="150"></line>
+      <line endX="220" startY="100" marked="true" color="-1920102913" endY="30" startX="150"></line>
+    </shape>
+    <shape name="butterfly" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="165"></point>
+        <point x="209" y="199"></point>
+        <point x="225" y="225"></point>
+        <point x="225" y="255"></point>
+        <point x="195" y="270"></point>
+        <point x="165" y="255"></point>
+        <point x="150" y="240"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="165"></point>
+        <point x="89" y="198"></point>
+        <point x="75" y="225"></point>
+        <point x="75" y="255"></point>
+        <point x="105" y="270"></point>
+        <point x="135" y="255"></point>
+        <point x="150" y="240"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="139" y="148"></point>
+        <point x="100" y="105"></point>
+        <point x="55" y="90"></point>
+        <point x="25" y="90"></point>
+        <point x="10" y="105"></point>
+        <point x="10" y="135"></point>
+        <point x="25" y="180"></point>
+        <point x="40" y="195"></point>
+        <point x="85" y="194"></point>
+        <point x="139" y="163"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="162" y="150"></point>
+        <point x="200" y="105"></point>
+        <point x="245" y="90"></point>
+        <point x="275" y="90"></point>
+        <point x="290" y="105"></point>
+        <point x="290" y="135"></point>
+        <point x="275" y="180"></point>
+        <point x="260" y="195"></point>
+        <point x="215" y="195"></point>
+        <point x="162" y="165"></point>
+      </polygon>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="255"></point>
+        <point x="135" y="225"></point>
+        <point x="120" y="150"></point>
+        <point x="135" y="120"></point>
+        <point x="150" y="105"></point>
+        <point x="165" y="120"></point>
+        <point x="180" y="150"></point>
+        <point x="165" y="225"></point>
+      </polygon>
+      <circle x="135" y="90" marked="false" color="255" diameter="30" filled="true"></circle>
+      <line endX="195" startY="105" marked="false" color="255" endY="60" startX="150"></line>
+      <line endX="105" startY="105" marked="false" color="255" endY="60" startX="150"></line>
+    </shape>
+    <shape name="car" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="300" y="180"></point>
+        <point x="279" y="164"></point>
+        <point x="261" y="144"></point>
+        <point x="240" y="135"></point>
+        <point x="226" y="132"></point>
+        <point x="213" y="106"></point>
+        <point x="203" y="84"></point>
+        <point x="185" y="63"></point>
+        <point x="159" y="50"></point>
+        <point x="135" y="50"></point>
+        <point x="75" y="60"></point>
+        <point x="0" y="150"></point>
+        <point x="0" y="165"></point>
+        <point x="0" y="225"></point>
+        <point x="300" y="225"></point>
+        <point x="300" y="180"></point>
+      </polygon>
+      <circle x="180" y="180" marked="false" color="255" diameter="90" filled="true"></circle>
+      <circle x="30" y="180" marked="false" color="255" diameter="90" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="162" y="80"></point>
+        <point x="132" y="78"></point>
+        <point x="134" y="135"></point>
+        <point x="209" y="135"></point>
+        <point x="194" y="105"></point>
+        <point x="189" y="96"></point>
+        <point x="180" y="89"></point>
+      </polygon>
+      <circle x="47" y="195" marked="true" color="-1920102913" diameter="58" filled="true"></circle>
+      <circle x="195" y="195" marked="true" color="-1920102913" diameter="58" filled="true"></circle>
+    </shape>
+    <shape name="circle" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+    </shape>
+    <shape name="circle 2" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+    </shape>
+    <shape name="cow" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="200" y="193"></point>
+        <point x="197" y="249"></point>
+        <point x="179" y="249"></point>
+        <point x="177" y="196"></point>
+        <point x="166" y="187"></point>
+        <point x="140" y="189"></point>
+        <point x="93" y="191"></point>
+        <point x="78" y="179"></point>
+        <point x="72" y="211"></point>
+        <point x="49" y="209"></point>
+        <point x="48" y="181"></point>
+        <point x="37" y="149"></point>
+        <point x="25" y="120"></point>
+        <point x="25" y="89"></point>
+        <point x="45" y="72"></point>
+        <point x="103" y="84"></point>
+        <point x="179" y="75"></point>
+        <point x="198" y="76"></point>
+        <point x="252" y="64"></point>
+        <point x="272" y="81"></point>
+        <point x="293" y="103"></point>
+        <point x="285" y="121"></point>
+        <point x="255" y="121"></point>
+        <point x="242" y="118"></point>
+        <point x="224" y="167"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="73" y="210"></point>
+        <point x="86" y="251"></point>
+        <point x="62" y="249"></point>
+        <point x="48" y="208"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="25" y="114"></point>
+        <point x="16" y="195"></point>
+        <point x="9" y="204"></point>
+        <point x="23" y="213"></point>
+        <point x="25" y="200"></point>
+        <point x="39" y="123"></point>
+      </polygon>
+    </shape>
+    <shape name="cylinder" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+    </shape>
+    <shape name="dot" rotatable="false" editableColorIndex="0">
+      <circle x="90" y="90" marked="true" color="-1920102913" diameter="120" filled="true"></circle>
+    </shape>
+    <shape name="face happy" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="8" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="255"></point>
+        <point x="90" y="239"></point>
+        <point x="62" y="213"></point>
+        <point x="47" y="191"></point>
+        <point x="67" y="179"></point>
+        <point x="90" y="203"></point>
+        <point x="109" y="218"></point>
+        <point x="150" y="225"></point>
+        <point x="192" y="218"></point>
+        <point x="210" y="203"></point>
+        <point x="227" y="181"></point>
+        <point x="251" y="194"></point>
+        <point x="236" y="217"></point>
+        <point x="212" y="240"></point>
+      </polygon>
+    </shape>
+    <shape name="face neutral" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="7" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <rectangle endX="240" startY="195" marked="false" color="255" endY="225" startX="60" filled="true"></rectangle>
+    </shape>
+    <shape name="face sad" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="8" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="168"></point>
+        <point x="90" y="184"></point>
+        <point x="62" y="210"></point>
+        <point x="47" y="232"></point>
+        <point x="67" y="244"></point>
+        <point x="90" y="220"></point>
+        <point x="109" y="205"></point>
+        <point x="150" y="198"></point>
+        <point x="192" y="205"></point>
+        <point x="210" y="220"></point>
+        <point x="227" y="242"></point>
+        <point x="251" y="229"></point>
+        <point x="236" y="206"></point>
+        <point x="212" y="183"></point>
+      </polygon>
+    </shape>
+    <shape name="fish" rotatable="false" editableColorIndex="0">
+      <polygon color="-1" filled="true" marked="false">
+        <point x="44" y="131"></point>
+        <point x="21" y="87"></point>
+        <point x="15" y="86"></point>
+        <point x="0" y="120"></point>
+        <point x="15" y="150"></point>
+        <point x="0" y="180"></point>
+        <point x="13" y="214"></point>
+        <point x="20" y="212"></point>
+        <point x="45" y="166"></point>
+      </polygon>
+      <polygon color="-1" filled="true" marked="false">
+        <point x="135" y="195"></point>
+        <point x="119" y="235"></point>
+        <point x="95" y="218"></point>
+        <point x="76" y="210"></point>
+        <point x="46" y="204"></point>
+        <point x="60" y="165"></point>
+      </polygon>
+      <polygon color="-1" filled="true" marked="false">
+        <point x="75" y="45"></point>
+        <point x="83" y="77"></point>
+        <point x="71" y="103"></point>
+        <point x="86" y="114"></point>
+        <point x="166" y="78"></point>
+        <point x="135" y="60"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="30" y="136"></point>
+        <point x="151" y="77"></point>
+        <point x="226" y="81"></point>
+        <point x="280" y="119"></point>
+        <point x="292" y="146"></point>
+        <point x="292" y="160"></point>
+        <point x="287" y="170"></point>
+        <point x="270" y="195"></point>
+        <point x="195" y="210"></point>
+        <point x="151" y="212"></point>
+        <point x="30" y="166"></point>
+      </polygon>
+      <circle x="215" y="106" marked="false" color="255" diameter="30" filled="true"></circle>
+    </shape>
+    <shape name="flag" rotatable="false" editableColorIndex="0">
+      <rectangle endX="75" startY="15" marked="true" color="-1920102913" endY="300" startX="60" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="90" y="150"></point>
+        <point x="270" y="90"></point>
+        <point x="90" y="30"></point>
+      </polygon>
+      <line endX="90" startY="135" marked="true" color="-1920102913" endY="135" startX="75"></line>
+      <line endX="90" startY="45" marked="true" color="-1920102913" endY="45" startX="75"></line>
+    </shape>
+    <shape name="flower" rotatable="false" editableColorIndex="0">
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="135" y="120"></point>
+        <point x="165" y="165"></point>
+        <point x="180" y="210"></point>
+        <point x="180" y="240"></point>
+        <point x="150" y="300"></point>
+        <point x="165" y="300"></point>
+        <point x="195" y="240"></point>
+        <point x="195" y="195"></point>
+        <point x="165" y="135"></point>
+      </polygon>
+      <circle x="85" y="132" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="130" y="147" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="192" y="85" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="85" y="40" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="177" y="40" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="177" y="132" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="70" y="85" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="130" y="25" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="96" y="51" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="113" y="68" marked="false" color="255" diameter="74" filled="true"></circle>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="189" y="233"></point>
+        <point x="219" y="188"></point>
+        <point x="249" y="173"></point>
+        <point x="279" y="188"></point>
+        <point x="234" y="218"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="180" y="255"></point>
+        <point x="150" y="210"></point>
+        <point x="105" y="210"></point>
+        <point x="75" y="240"></point>
+        <point x="135" y="240"></point>
+      </polygon>
+    </shape>
+    <shape name="house" rotatable="false" editableColorIndex="0">
+      <rectangle endX="255" startY="120" marked="true" color="-1920102913" endY="285" startX="45" filled="true"></rectangle>
+      <rectangle endX="180" startY="210" marked="false" color="255" endY="285" startX="120" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="15" y="120"></point>
+        <point x="150" y="15"></point>
+        <point x="285" y="120"></point>
+      </polygon>
+      <line endX="270" startY="120" marked="false" color="255" endY="120" startX="30"></line>
+    </shape>
+    <shape name="leaf" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="210"></point>
+        <point x="135" y="195"></point>
+        <point x="120" y="210"></point>
+        <point x="60" y="210"></point>
+        <point x="30" y="195"></point>
+        <point x="60" y="180"></point>
+        <point x="60" y="165"></point>
+        <point x="15" y="135"></point>
+        <point x="30" y="120"></point>
+        <point x="15" y="105"></point>
+        <point x="40" y="104"></point>
+        <point x="45" y="90"></point>
+        <point x="60" y="90"></point>
+        <point x="90" y="105"></point>
+        <point x="105" y="120"></point>
+        <point x="120" y="120"></point>
+        <point x="105" y="60"></point>
+        <point x="120" y="60"></point>
+        <point x="135" y="30"></point>
+        <point x="150" y="15"></point>
+        <point x="165" y="30"></point>
+        <point x="180" y="60"></point>
+        <point x="195" y="60"></point>
+        <point x="180" y="120"></point>
+        <point x="195" y="120"></point>
+        <point x="210" y="105"></point>
+        <point x="240" y="90"></point>
+        <point x="255" y="90"></point>
+        <point x="263" y="104"></point>
+        <point x="285" y="105"></point>
+        <point x="270" y="120"></point>
+        <point x="285" y="135"></point>
+        <point x="240" y="165"></point>
+        <point x="240" y="180"></point>
+        <point x="270" y="195"></point>
+        <point x="240" y="210"></point>
+        <point x="180" y="210"></point>
+        <point x="165" y="195"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="195"></point>
+        <point x="135" y="240"></point>
+        <point x="120" y="255"></point>
+        <point x="105" y="255"></point>
+        <point x="105" y="285"></point>
+        <point x="135" y="285"></point>
+        <point x="165" y="240"></point>
+        <point x="165" y="195"></point>
+      </polygon>
+    </shape>
+    <shape name="line" rotatable="true" editableColorIndex="0">
+      <line endX="150" startY="0" marked="true" color="-1920102913" endY="300" startX="150"></line>
+    </shape>
+    <shape name="line half" rotatable="true" editableColorIndex="0">
+      <line endX="150" startY="0" marked="true" color="-1920102913" endY="150" startX="150"></line>
+    </shape>
+    <shape name="pentagon" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="15"></point>
+        <point x="15" y="120"></point>
+        <point x="60" y="285"></point>
+        <point x="240" y="285"></point>
+        <point x="285" y="120"></point>
+      </polygon>
+    </shape>
+    <shape name="person" rotatable="false" editableColorIndex="0">
+      <circle x="110" y="5" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="90"></point>
+        <point x="120" y="195"></point>
+        <point x="90" y="285"></point>
+        <point x="105" y="300"></point>
+        <point x="135" y="300"></point>
+        <point x="150" y="225"></point>
+        <point x="165" y="300"></point>
+        <point x="195" y="300"></point>
+        <point x="210" y="285"></point>
+        <point x="180" y="195"></point>
+        <point x="195" y="90"></point>
+      </polygon>
+      <rectangle endX="172" startY="79" marked="true" color="-1920102913" endY="94" startX="127" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="195" y="90"></point>
+        <point x="240" y="150"></point>
+        <point x="225" y="180"></point>
+        <point x="165" y="105"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="90"></point>
+        <point x="60" y="150"></point>
+        <point x="75" y="180"></point>
+        <point x="135" y="105"></point>
+      </polygon>
+    </shape>
+    <shape name="plant" rotatable="false" editableColorIndex="0">
+      <rectangle endX="165" startY="90" marked="true" color="-1920102913" endY="300" startX="135" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="255"></point>
+        <point x="90" y="210"></point>
+        <point x="45" y="195"></point>
+        <point x="75" y="255"></point>
+        <point x="135" y="285"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="255"></point>
+        <point x="210" y="210"></point>
+        <point x="255" y="195"></point>
+        <point x="225" y="255"></point>
+        <point x="165" y="285"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="180"></point>
+        <point x="90" y="135"></point>
+        <point x="45" y="120"></point>
+        <point x="75" y="180"></point>
+        <point x="135" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="180"></point>
+        <point x="165" y="210"></point>
+        <point x="225" y="180"></point>
+        <point x="255" y="120"></point>
+        <point x="210" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="105"></point>
+        <point x="90" y="60"></point>
+        <point x="45" y="45"></point>
+        <point x="75" y="105"></point>
+        <point x="135" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="105"></point>
+        <point x="165" y="135"></point>
+        <point x="225" y="105"></point>
+        <point x="255" y="45"></point>
+        <point x="210" y="60"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="90"></point>
+        <point x="120" y="45"></point>
+        <point x="150" y="15"></point>
+        <point x="180" y="45"></point>
+        <point x="165" y="90"></point>
+      </polygon>
+    </shape>
+    <shape name="square" rotatable="false" editableColorIndex="0">
+      <rectangle endX="270" startY="30" marked="true" color="-1920102913" endY="270" startX="30" filled="true"></rectangle>
+    </shape>
+    <shape name="square 2" rotatable="false" editableColorIndex="0">
+      <rectangle endX="270" startY="30" marked="true" color="-1920102913" endY="270" startX="30" filled="true"></rectangle>
+      <rectangle endX="240" startY="60" marked="false" color="255" endY="240" startX="60" filled="true"></rectangle>
+    </shape>
+    <shape name="star" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="151" y="1"></point>
+        <point x="185" y="108"></point>
+        <point x="298" y="108"></point>
+        <point x="207" y="175"></point>
+        <point x="242" y="282"></point>
+        <point x="151" y="216"></point>
+        <point x="59" y="282"></point>
+        <point x="94" y="175"></point>
+        <point x="3" y="108"></point>
+        <point x="116" y="108"></point>
+      </polygon>
+    </shape>
+    <shape name="target" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+      <circle x="60" y="60" marked="true" color="-1920102913" diameter="180" filled="true"></circle>
+      <circle x="90" y="90" marked="false" color="255" diameter="120" filled="true"></circle>
+      <circle x="120" y="120" marked="true" color="-1920102913" diameter="60" filled="true"></circle>
+    </shape>
+    <shape name="tree" rotatable="false" editableColorIndex="0">
+      <circle x="118" y="3" marked="true" color="-1920102913" diameter="94" filled="true"></circle>
+      <rectangle endX="180" startY="195" marked="false" color="-1653716737" endY="300" startX="120" filled="true"></rectangle>
+      <circle x="65" y="21" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="116" y="41" marked="true" color="-1920102913" diameter="127" filled="true"></circle>
+      <circle x="45" y="90" marked="true" color="-1920102913" diameter="120" filled="true"></circle>
+      <circle x="104" y="74" marked="true" color="-1920102913" diameter="152" filled="true"></circle>
+    </shape>
+    <shape name="triangle" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="30"></point>
+        <point x="15" y="255"></point>
+        <point x="285" y="255"></point>
+      </polygon>
+    </shape>
+    <shape name="triangle 2" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="30"></point>
+        <point x="15" y="255"></point>
+        <point x="285" y="255"></point>
+      </polygon>
+      <polygon color="255" filled="true" marked="false">
+        <point x="151" y="99"></point>
+        <point x="225" y="223"></point>
+        <point x="75" y="224"></point>
+      </polygon>
+    </shape>
+    <shape name="truck" rotatable="false" editableColorIndex="0">
+      <rectangle endX="195" startY="45" marked="true" color="-1920102913" endY="187" startX="4" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="296" y="193"></point>
+        <point x="296" y="150"></point>
+        <point x="259" y="134"></point>
+        <point x="244" y="104"></point>
+        <point x="208" y="104"></point>
+        <point x="207" y="194"></point>
+      </polygon>
+      <rectangle endX="195" startY="60" marked="false" color="-1" endY="105" startX="195" filled="true"></rectangle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="238" y="112"></point>
+        <point x="252" y="141"></point>
+        <point x="219" y="141"></point>
+        <point x="218" y="112"></point>
+      </polygon>
+      <circle x="234" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <rectangle endX="214" startY="185" marked="true" color="-1920102913" endY="194" startX="181" filled="true"></rectangle>
+      <circle x="144" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <circle x="24" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <circle x="24" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+      <circle x="144" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+      <circle x="234" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+    </shape>
+    <shape name="turtle" rotatable="true" editableColorIndex="0">
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="215" y="204"></point>
+        <point x="240" y="233"></point>
+        <point x="246" y="254"></point>
+        <point x="228" y="266"></point>
+        <point x="215" y="252"></point>
+        <point x="193" y="210"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="195" y="90"></point>
+        <point x="225" y="75"></point>
+        <point x="245" y="75"></point>
+        <point x="260" y="89"></point>
+        <point x="269" y="108"></point>
+        <point x="261" y="124"></point>
+        <point x="240" y="105"></point>
+        <point x="225" y="105"></point>
+        <point x="210" y="105"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="105" y="90"></point>
+        <point x="75" y="75"></point>
+        <point x="55" y="75"></point>
+        <point x="40" y="89"></point>
+        <point x="31" y="108"></point>
+        <point x="39" y="124"></point>
+        <point x="60" y="105"></point>
+        <point x="75" y="105"></point>
+        <point x="90" y="105"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="132" y="85"></point>
+        <point x="134" y="64"></point>
+        <point x="107" y="51"></point>
+        <point x="108" y="17"></point>
+        <point x="150" y="2"></point>
+        <point x="192" y="18"></point>
+        <point x="192" y="52"></point>
+        <point x="169" y="65"></point>
+        <point x="172" y="87"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="85" y="204"></point>
+        <point x="60" y="233"></point>
+        <point x="54" y="254"></point>
+        <point x="72" y="266"></point>
+        <point x="85" y="252"></point>
+        <point x="107" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="119" y="75"></point>
+        <point x="179" y="75"></point>
+        <point x="209" y="101"></point>
+        <point x="224" y="135"></point>
+        <point x="220" y="225"></point>
+        <point x="175" y="261"></point>
+        <point x="128" y="261"></point>
+        <point x="81" y="224"></point>
+        <point x="74" y="135"></point>
+        <point x="88" y="99"></point>
+      </polygon>
+    </shape>
+    <shape name="wheel" rotatable="false" editableColorIndex="0">
+      <circle x="3" y="3" marked="true" color="-1920102913" diameter="294" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+      <line endX="150" startY="285" marked="true" color="-1920102913" endY="15" startX="150"></line>
+      <line endX="285" startY="150" marked="true" color="-1920102913" endY="150" startX="15"></line>
+      <circle x="120" y="120" marked="true" color="-1920102913" diameter="60" filled="true"></circle>
+      <line endX="79" startY="40" marked="true" color="-1920102913" endY="269" startX="216"></line>
+      <line endX="269" startY="84" marked="true" color="-1920102913" endY="221" startX="40"></line>
+      <line endX="269" startY="216" marked="true" color="-1920102913" endY="79" startX="40"></line>
+      <line endX="221" startY="40" marked="true" color="-1920102913" endY="269" startX="84"></line>
+    </shape>
+    <shape name="x" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="270" y="75"></point>
+        <point x="225" y="30"></point>
+        <point x="30" y="225"></point>
+        <point x="75" y="270"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="30" y="75"></point>
+        <point x="75" y="30"></point>
+        <point x="270" y="225"></point>
+        <point x="225" y="270"></point>
+      </polygon>
+    </shape>
+  </turtleShapes>
+  <linkShapes>
+    <shape name="default" curviness="0.0">
+      <lines>
+        <line x="-0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+        <line x="0.0" visible="true">
+          <dash value="1.0"></dash>
+          <dash value="0.0"></dash>
+        </line>
+        <line x="0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+      </lines>
+      <indicator>
+        <shape name="link direction" rotatable="true" editableColorIndex="0">
+          <line endX="90" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+          <line endX="210" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+        </shape>
+      </indicator>
+    </shape>
+  </linkShapes>
+  <previewCommands>setup
+repeat 20 [ go ]</previewCommands>
+  <experiments>
+    <experiment name="main" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="600">
+      <setup>random-seed behaviorspace-run-number
+setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>D_school</metric>
+        <metric>D_track</metric>
+        <metric>D_weighted</metric>
+        <metric>I_b_school</metric>
+        <metric>I_b_track</metric>
+        <metric>I_b_weighted</metric>
+        <metric>convergence-type</metric>
+        <metric>share-out-of-catchment</metric>
+        <metric>share-out-of-catchment-black</metric>
+        <metric>share-out-of-catchment-white</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="J">
+          <value value="9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="N">
+          <value value="1800"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="S_b">
+          <value value="0.27"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y_sd">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="delta">
+          <value value="-0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="alpha">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y">
+          <value value="0.17"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="lambda">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="omega">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="V">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="T">
+          <value value="0.74"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="theta">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="beta">
+          <value value="&quot;no-tracking&quot;"></value>
+          <value value="&quot;tracking&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="kappa">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="benchmark" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="600">
+      <setup>random-seed behaviorspace-run-number
+setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>D_school</metric>
+        <metric>D_track</metric>
+        <metric>D_weighted</metric>
+        <metric>I_b_school</metric>
+        <metric>I_b_track</metric>
+        <metric>I_b_weighted</metric>
+        <metric>convergence-type</metric>
+        <metric>share-out-of-catchment</metric>
+        <metric>share-out-of-catchment-black</metric>
+        <metric>share-out-of-catchment-white</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="J">
+          <value value="9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="N">
+          <value value="1800"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="S_b">
+          <value value="0.27"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y_sd">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="delta">
+          <value value="-0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="alpha">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y">
+          <value value="0.17"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="lambda">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="omega">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="V">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="T">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="theta">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="beta">
+          <value value="&quot;no-tracking&quot;"></value>
+          <value value="&quot;tracking&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="kappa">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="main-by-achievement" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="600">
+      <setup>random-seed behaviorspace-run-number
+setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>D_school</metric>
+        <metric>D_track</metric>
+        <metric>D_weighted</metric>
+        <metric>I_b_school</metric>
+        <metric>I_b_track</metric>
+        <metric>I_b_weighted</metric>
+        <metric>convergence-type</metric>
+        <metric>share-out-of-catchment</metric>
+        <metric>share-out-of-catchment-black</metric>
+        <metric>share-out-of-catchment-white</metric>
+        <metric>D_school_top</metric>
+        <metric>D_track_top</metric>
+        <metric>I_b_school_top</metric>
+        <metric>I_b_track_top</metric>
+        <metric>D_school_rest</metric>
+        <metric>D_track_rest</metric>
+        <metric>I_b_school_rest</metric>
+        <metric>I_b_track_rest</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="J">
+          <value value="9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="N">
+          <value value="1800"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="S_b">
+          <value value="0.27"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y_sd">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="delta">
+          <value value="-0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="alpha">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y">
+          <value value="0.17"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="lambda">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="omega">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="V">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="T">
+          <value value="0.74"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="theta">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="beta">
+          <value value="&quot;no-tracking&quot;"></value>
+          <value value="&quot;tracking&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="kappa">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="main-by-achievement-benchmark" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="600">
+      <setup>random-seed behaviorspace-run-number
+setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>D_school</metric>
+        <metric>D_track</metric>
+        <metric>D_weighted</metric>
+        <metric>I_b_school</metric>
+        <metric>I_b_track</metric>
+        <metric>I_b_weighted</metric>
+        <metric>convergence-type</metric>
+        <metric>share-out-of-catchment</metric>
+        <metric>share-out-of-catchment-black</metric>
+        <metric>share-out-of-catchment-white</metric>
+        <metric>D_school_top</metric>
+        <metric>D_track_top</metric>
+        <metric>I_b_school_top</metric>
+        <metric>I_b_track_top</metric>
+        <metric>D_school_rest</metric>
+        <metric>D_track_rest</metric>
+        <metric>I_b_school_rest</metric>
+        <metric>I_b_track_rest</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="J">
+          <value value="9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="N">
+          <value value="1800"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="S_b">
+          <value value="0.27"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y_sd">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="delta">
+          <value value="-0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="alpha">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y">
+          <value value="0.17"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="lambda">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="omega">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="V">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="T">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="theta">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="beta">
+          <value value="&quot;no-tracking&quot;"></value>
+          <value value="&quot;tracking&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="kappa">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="sens-homophily" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="600">
+      <setup>random-seed behaviorspace-run-number
+setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>D_school</metric>
+        <metric>D_track</metric>
+        <metric>D_weighted</metric>
+        <metric>I_b_school</metric>
+        <metric>I_b_track</metric>
+        <metric>I_b_weighted</metric>
+        <metric>convergence-type</metric>
+        <metric>share-out-of-catchment</metric>
+        <metric>share-out-of-catchment-black</metric>
+        <metric>share-out-of-catchment-white</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="J">
+          <value value="9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="N">
+          <value value="1800"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="S_b">
+          <value value="0.27"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y_sd">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="delta">
+          <value value="-0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="alpha">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y">
+          <value value="0.17"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="lambda">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="omega">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="V">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="T">
+          <value value="0.74"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="theta">
+          <value value="0.2"></value>
+          <value value="0.25"></value>
+          <value value="0.3"></value>
+          <value value="0.35"></value>
+          <value value="0.4"></value>
+          <value value="0.45"></value>
+          <value value="0.5"></value>
+          <value value="0.55"></value>
+          <value value="0.6"></value>
+          <value value="0.65"></value>
+          <value value="0.7"></value>
+          <value value="0.75"></value>
+          <value value="0.8"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="beta">
+          <value value="&quot;no-tracking&quot;"></value>
+          <value value="&quot;tracking&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="kappa">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="sens-information" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="600">
+      <setup>random-seed behaviorspace-run-number
+setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>D_school</metric>
+        <metric>D_track</metric>
+        <metric>D_weighted</metric>
+        <metric>I_b_school</metric>
+        <metric>I_b_track</metric>
+        <metric>I_b_weighted</metric>
+        <metric>convergence-type</metric>
+        <metric>share-out-of-catchment</metric>
+        <metric>share-out-of-catchment-black</metric>
+        <metric>share-out-of-catchment-white</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="J">
+          <value value="9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="N">
+          <value value="1800"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="S_b">
+          <value value="0.27"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y_sd">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="delta">
+          <value value="-0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nu">
+          <value value="0"></value>
+          <value value="0.05"></value>
+          <value value="0.1"></value>
+          <value value="0.15"></value>
+          <value value="0.2"></value>
+          <value value="0.25"></value>
+          <value value="0.3"></value>
+          <value value="0.35"></value>
+          <value value="0.4"></value>
+          <value value="0.45"></value>
+          <value value="0.5"></value>
+          <value value="0.55"></value>
+          <value value="0.6"></value>
+          <value value="0.65"></value>
+          <value value="0.7"></value>
+          <value value="0.75"></value>
+          <value value="0.8"></value>
+          <value value="0.85"></value>
+          <value value="0.9"></value>
+          <value value="0.95"></value>
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="alpha">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y">
+          <value value="0.17"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="lambda">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="omega">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="V">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="T">
+          <value value="0.74"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="theta">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="beta">
+          <value value="&quot;no-tracking&quot;"></value>
+          <value value="&quot;tracking&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="kappa">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="sens-achievement-gap" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="600">
+      <setup>random-seed behaviorspace-run-number
+setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>D_school</metric>
+        <metric>D_track</metric>
+        <metric>D_weighted</metric>
+        <metric>I_b_school</metric>
+        <metric>I_b_track</metric>
+        <metric>I_b_weighted</metric>
+        <metric>convergence-type</metric>
+        <metric>share-out-of-catchment</metric>
+        <metric>share-out-of-catchment-black</metric>
+        <metric>share-out-of-catchment-white</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="J">
+          <value value="9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="N">
+          <value value="1800"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="S_b">
+          <value value="0.27"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y_sd">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="delta">
+          <value value="0"></value>
+          <value value="-0.05"></value>
+          <value value="-0.1"></value>
+          <value value="-0.15"></value>
+          <value value="-0.2"></value>
+          <value value="-0.25"></value>
+          <value value="-0.3"></value>
+          <value value="-0.35"></value>
+          <value value="-0.4"></value>
+          <value value="-0.45"></value>
+          <value value="-0.5"></value>
+          <value value="-0.55"></value>
+          <value value="-0.6"></value>
+          <value value="-0.65"></value>
+          <value value="-0.7"></value>
+          <value value="-0.75"></value>
+          <value value="-0.8"></value>
+          <value value="-0.85"></value>
+          <value value="-0.9"></value>
+          <value value="-0.95"></value>
+          <value value="-1"></value>
+          <value value="-1.05"></value>
+          <value value="-1.1"></value>
+          <value value="-1.15"></value>
+          <value value="-1.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="alpha">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y">
+          <value value="0.17"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="lambda">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="omega">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="V">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="T">
+          <value value="0.74"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="theta">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="beta">
+          <value value="&quot;no-tracking&quot;"></value>
+          <value value="&quot;tracking&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="kappa">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="sens-achievement-gap-by-information" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="600">
+      <setup>random-seed behaviorspace-run-number
+setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>D_school</metric>
+        <metric>D_track</metric>
+        <metric>D_weighted</metric>
+        <metric>I_b_school</metric>
+        <metric>I_b_track</metric>
+        <metric>I_b_weighted</metric>
+        <metric>convergence-type</metric>
+        <metric>share-out-of-catchment</metric>
+        <metric>share-out-of-catchment-black</metric>
+        <metric>share-out-of-catchment-white</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="J">
+          <value value="9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="N">
+          <value value="1800"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="S_b">
+          <value value="0.27"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y_sd">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="delta">
+          <value value="0"></value>
+          <value value="-0.3"></value>
+          <value value="-0.6"></value>
+          <value value="-0.9"></value>
+          <value value="-1.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nu">
+          <value value="0"></value>
+          <value value="0.05"></value>
+          <value value="0.1"></value>
+          <value value="0.15"></value>
+          <value value="0.2"></value>
+          <value value="0.25"></value>
+          <value value="0.3"></value>
+          <value value="0.35"></value>
+          <value value="0.4"></value>
+          <value value="0.45"></value>
+          <value value="0.5"></value>
+          <value value="0.55"></value>
+          <value value="0.6"></value>
+          <value value="0.65"></value>
+          <value value="0.7"></value>
+          <value value="0.75"></value>
+          <value value="0.8"></value>
+          <value value="0.85"></value>
+          <value value="0.9"></value>
+          <value value="0.95"></value>
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="alpha">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y">
+          <value value="0.17"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="lambda">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="omega">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="V">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="T">
+          <value value="0.74"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="theta">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="beta">
+          <value value="&quot;no-tracking&quot;"></value>
+          <value value="&quot;tracking&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="kappa">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="sens-racial-preference" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="600">
+      <setup>random-seed behaviorspace-run-number
+setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>D_school</metric>
+        <metric>D_track</metric>
+        <metric>D_weighted</metric>
+        <metric>I_b_school</metric>
+        <metric>I_b_track</metric>
+        <metric>I_b_weighted</metric>
+        <metric>convergence-type</metric>
+        <metric>share-out-of-catchment</metric>
+        <metric>share-out-of-catchment-black</metric>
+        <metric>share-out-of-catchment-white</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="J">
+          <value value="9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="N">
+          <value value="1800"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="S_b">
+          <value value="0.27"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y_sd">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="delta">
+          <value value="-0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="alpha">
+          <value value="0.5"></value>
+          <value value="0.55"></value>
+          <value value="0.6"></value>
+          <value value="0.65"></value>
+          <value value="0.7"></value>
+          <value value="0.75"></value>
+          <value value="0.8"></value>
+          <value value="0.85"></value>
+          <value value="0.9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y">
+          <value value="0.17"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="lambda">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="omega">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="V">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="T">
+          <value value="0.74"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="theta">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="beta">
+          <value value="&quot;no-tracking&quot;"></value>
+          <value value="&quot;tracking&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="kappa">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="sens-satisfaction-threshold" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="600">
+      <setup>random-seed behaviorspace-run-number
+setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>D_school</metric>
+        <metric>D_track</metric>
+        <metric>D_weighted</metric>
+        <metric>I_b_school</metric>
+        <metric>I_b_track</metric>
+        <metric>I_b_weighted</metric>
+        <metric>convergence-type</metric>
+        <metric>share-out-of-catchment</metric>
+        <metric>share-out-of-catchment-black</metric>
+        <metric>share-out-of-catchment-white</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="J">
+          <value value="9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="N">
+          <value value="1800"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="S_b">
+          <value value="0.27"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y_sd">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="delta">
+          <value value="-0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="alpha">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y">
+          <value value="0.17"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="lambda">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="omega">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="V">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="T">
+          <value value="0.68"></value>
+          <value value="0.7"></value>
+          <value value="0.72"></value>
+          <value value="0.74"></value>
+          <value value="0.76"></value>
+          <value value="0.78"></value>
+          <value value="0.8"></value>
+          <value value="0.82"></value>
+          <value value="0.84"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="theta">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="beta">
+          <value value="&quot;no-tracking&quot;"></value>
+          <value value="&quot;tracking&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="kappa">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="sens-contact-weight-low" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="600">
+      <setup>random-seed behaviorspace-run-number
+set omega lambda
+setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>D_school</metric>
+        <metric>D_track</metric>
+        <metric>D_weighted</metric>
+        <metric>I_b_school</metric>
+        <metric>I_b_track</metric>
+        <metric>I_b_weighted</metric>
+        <metric>convergence-type</metric>
+        <metric>share-out-of-catchment</metric>
+        <metric>share-out-of-catchment-black</metric>
+        <metric>share-out-of-catchment-white</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="J">
+          <value value="9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="N">
+          <value value="1800"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="S_b">
+          <value value="0.27"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y_sd">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="delta">
+          <value value="-0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="alpha">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y">
+          <value value="0.17"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="lambda">
+          <value value="0"></value>
+          <value value="0.05"></value>
+          <value value="0.1"></value>
+          <value value="0.15"></value>
+          <value value="0.2"></value>
+          <value value="0.25"></value>
+          <value value="0.3"></value>
+          <value value="0.35"></value>
+          <value value="0.4"></value>
+          <value value="0.45"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="V">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="T">
+          <value value="0.74"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="theta">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="beta">
+          <value value="&quot;no-tracking&quot;"></value>
+          <value value="&quot;tracking&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="kappa">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="sens-contact-weight-high" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="600">
+      <setup>random-seed behaviorspace-run-number
+set omega lambda
+setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>D_school</metric>
+        <metric>D_track</metric>
+        <metric>D_weighted</metric>
+        <metric>I_b_school</metric>
+        <metric>I_b_track</metric>
+        <metric>I_b_weighted</metric>
+        <metric>convergence-type</metric>
+        <metric>share-out-of-catchment</metric>
+        <metric>share-out-of-catchment-black</metric>
+        <metric>share-out-of-catchment-white</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="J">
+          <value value="9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="N">
+          <value value="1800"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="S_b">
+          <value value="0.27"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y_sd">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="delta">
+          <value value="-0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="alpha">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y">
+          <value value="0.17"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="lambda">
+          <value value="0.5"></value>
+          <value value="0.55"></value>
+          <value value="0.6"></value>
+          <value value="0.65"></value>
+          <value value="0.7"></value>
+          <value value="0.75"></value>
+          <value value="0.8"></value>
+          <value value="0.85"></value>
+          <value value="0.9"></value>
+          <value value="0.95"></value>
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="V">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="T">
+          <value value="0.74"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="theta">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="beta">
+          <value value="&quot;no-tracking&quot;"></value>
+          <value value="&quot;tracking&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="kappa">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="sens-achievement-preference" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="600">
+      <setup>random-seed behaviorspace-run-number
+setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>D_school</metric>
+        <metric>D_track</metric>
+        <metric>D_weighted</metric>
+        <metric>I_b_school</metric>
+        <metric>I_b_track</metric>
+        <metric>I_b_weighted</metric>
+        <metric>convergence-type</metric>
+        <metric>share-out-of-catchment</metric>
+        <metric>share-out-of-catchment-black</metric>
+        <metric>share-out-of-catchment-white</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="J">
+          <value value="9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="N">
+          <value value="1800"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="S_b">
+          <value value="0.27"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y_sd">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="delta">
+          <value value="-0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="alpha">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y">
+          <value value="0.17"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="lambda">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="omega">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="V">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="T">
+          <value value="0.74"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="theta">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="beta">
+          <value value="&quot;no-tracking&quot;"></value>
+          <value value="&quot;tracking&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="kappa">
+          <value value="0"></value>
+          <value value="0.25"></value>
+          <value value="0.5"></value>
+          <value value="0.75"></value>
+          <value value="1"></value>
+          <value value="1.25"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="sens-outcome-weight" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="600">
+      <setup>random-seed behaviorspace-run-number
+setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>D_school</metric>
+        <metric>D_track</metric>
+        <metric>D_weighted</metric>
+        <metric>I_b_school</metric>
+        <metric>I_b_track</metric>
+        <metric>I_b_weighted</metric>
+        <metric>convergence-type</metric>
+        <metric>share-out-of-catchment</metric>
+        <metric>share-out-of-catchment-black</metric>
+        <metric>share-out-of-catchment-white</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="J">
+          <value value="9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="N">
+          <value value="1800"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="S_b">
+          <value value="0.27"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y_sd">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="delta">
+          <value value="-0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="alpha">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y">
+          <value value="0.17"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="lambda">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="omega">
+          <value value="0"></value>
+          <value value="0.05"></value>
+          <value value="0.1"></value>
+          <value value="0.15"></value>
+          <value value="0.2"></value>
+          <value value="0.25"></value>
+          <value value="0.3"></value>
+          <value value="0.35"></value>
+          <value value="0.4"></value>
+          <value value="0.45"></value>
+          <value value="0.5"></value>
+          <value value="0.55"></value>
+          <value value="0.6"></value>
+          <value value="0.65"></value>
+          <value value="0.7"></value>
+          <value value="0.75"></value>
+          <value value="0.8"></value>
+          <value value="0.85"></value>
+          <value value="0.9"></value>
+          <value value="0.95"></value>
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="V">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="T">
+          <value value="0.74"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="theta">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="beta">
+          <value value="&quot;no-tracking&quot;"></value>
+          <value value="&quot;tracking&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="kappa">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="sens-vacancy" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="600">
+      <setup>random-seed behaviorspace-run-number
+setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>D_school</metric>
+        <metric>D_track</metric>
+        <metric>D_weighted</metric>
+        <metric>I_b_school</metric>
+        <metric>I_b_track</metric>
+        <metric>I_b_weighted</metric>
+        <metric>convergence-type</metric>
+        <metric>share-out-of-catchment</metric>
+        <metric>share-out-of-catchment-black</metric>
+        <metric>share-out-of-catchment-white</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="J">
+          <value value="9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="N">
+          <value value="1800"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="S_b">
+          <value value="0.27"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y_sd">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="delta">
+          <value value="-0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="alpha">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y">
+          <value value="0.17"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="lambda">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="omega">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="V">
+          <value value="0.1"></value>
+          <value value="0.15"></value>
+          <value value="0.2"></value>
+          <value value="0.25"></value>
+          <value value="0.3"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="T">
+          <value value="0.74"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="theta">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="beta">
+          <value value="&quot;no-tracking&quot;"></value>
+          <value value="&quot;tracking&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="kappa">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="sens-advanced-share" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="600">
+      <setup>random-seed behaviorspace-run-number
+setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>D_school</metric>
+        <metric>D_track</metric>
+        <metric>D_weighted</metric>
+        <metric>I_b_school</metric>
+        <metric>I_b_track</metric>
+        <metric>I_b_weighted</metric>
+        <metric>convergence-type</metric>
+        <metric>share-out-of-catchment</metric>
+        <metric>share-out-of-catchment-black</metric>
+        <metric>share-out-of-catchment-white</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="J">
+          <value value="9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="N">
+          <value value="1800"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="S_b">
+          <value value="0.27"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y_sd">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="delta">
+          <value value="-0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="alpha">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y">
+          <value value="0.1"></value>
+          <value value="0.15"></value>
+          <value value="0.17"></value>
+          <value value="0.2"></value>
+          <value value="0.25"></value>
+          <value value="0.3"></value>
+          <value value="0.35"></value>
+          <value value="0.4"></value>
+          <value value="0.45"></value>
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="lambda">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="omega">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="V">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="T">
+          <value value="0.74"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="theta">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="beta">
+          <value value="&quot;no-tracking&quot;"></value>
+          <value value="&quot;tracking&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="kappa">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="sens-achievement-gap-by-homophily" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="600">
+      <setup>random-seed behaviorspace-run-number
+setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>D_school</metric>
+        <metric>D_track</metric>
+        <metric>D_weighted</metric>
+        <metric>I_b_school</metric>
+        <metric>I_b_track</metric>
+        <metric>I_b_weighted</metric>
+        <metric>convergence-type</metric>
+        <metric>share-out-of-catchment</metric>
+        <metric>share-out-of-catchment-black</metric>
+        <metric>share-out-of-catchment-white</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="J">
+          <value value="9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="N">
+          <value value="1800"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="S_b">
+          <value value="0.27"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y_sd">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="delta">
+          <value value="0"></value>
+          <value value="-0.3"></value>
+          <value value="-0.6"></value>
+          <value value="-0.9"></value>
+          <value value="-1.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="alpha">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y">
+          <value value="0.17"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="lambda">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="omega">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="V">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="T">
+          <value value="0.74"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="theta">
+          <value value="0.2"></value>
+          <value value="0.25"></value>
+          <value value="0.3"></value>
+          <value value="0.35"></value>
+          <value value="0.4"></value>
+          <value value="0.45"></value>
+          <value value="0.5"></value>
+          <value value="0.55"></value>
+          <value value="0.6"></value>
+          <value value="0.65"></value>
+          <value value="0.7"></value>
+          <value value="0.75"></value>
+          <value value="0.8"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="beta">
+          <value value="&quot;no-tracking&quot;"></value>
+          <value value="&quot;tracking&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="kappa">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="sens-homophily-by-information" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="600">
+      <setup>random-seed behaviorspace-run-number
+setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>D_school</metric>
+        <metric>D_track</metric>
+        <metric>D_weighted</metric>
+        <metric>I_b_school</metric>
+        <metric>I_b_track</metric>
+        <metric>I_b_weighted</metric>
+        <metric>convergence-type</metric>
+        <metric>share-out-of-catchment</metric>
+        <metric>share-out-of-catchment-black</metric>
+        <metric>share-out-of-catchment-white</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="J">
+          <value value="9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="N">
+          <value value="1800"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="S_b">
+          <value value="0.27"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y_sd">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="delta">
+          <value value="-0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nu">
+          <value value="0"></value>
+          <value value="0.25"></value>
+          <value value="0.5"></value>
+          <value value="0.75"></value>
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="alpha">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y">
+          <value value="0.17"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="lambda">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="omega">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="V">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="T">
+          <value value="0.74"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="theta">
+          <value value="0.2"></value>
+          <value value="0.25"></value>
+          <value value="0.3"></value>
+          <value value="0.35"></value>
+          <value value="0.4"></value>
+          <value value="0.45"></value>
+          <value value="0.5"></value>
+          <value value="0.55"></value>
+          <value value="0.6"></value>
+          <value value="0.65"></value>
+          <value value="0.7"></value>
+          <value value="0.75"></value>
+          <value value="0.8"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="beta">
+          <value value="&quot;no-tracking&quot;"></value>
+          <value value="&quot;tracking&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="kappa">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="sens-racial-composition" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="600">
+      <setup>random-seed behaviorspace-run-number
+setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>D_school</metric>
+        <metric>D_track</metric>
+        <metric>D_weighted</metric>
+        <metric>I_b_school</metric>
+        <metric>I_b_track</metric>
+        <metric>I_b_weighted</metric>
+        <metric>convergence-type</metric>
+        <metric>share-out-of-catchment</metric>
+        <metric>share-out-of-catchment-black</metric>
+        <metric>share-out-of-catchment-white</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="J">
+          <value value="9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="N">
+          <value value="1800"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="S_b">
+          <value value="0.15"></value>
+          <value value="0.2"></value>
+          <value value="0.25"></value>
+          <value value="0.27"></value>
+          <value value="0.3"></value>
+          <value value="0.35"></value>
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y_sd">
+          <value value="0"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="delta">
+          <value value="-0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="alpha">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y">
+          <value value="0.17"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="lambda">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="omega">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="V">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="T">
+          <value value="0.74"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="theta">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="beta">
+          <value value="&quot;no-tracking&quot;"></value>
+          <value value="&quot;tracking&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="kappa">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+    <experiment name="sens-heterogeneous-tracking" repetitions="500" sequentialRunOrder="true" runMetricsEveryStep="false" timeLimit="600">
+      <setup>random-seed behaviorspace-run-number
+setup</setup>
+      <go>go</go>
+      <metrics>
+        <metric>D_school</metric>
+        <metric>D_track</metric>
+        <metric>D_weighted</metric>
+        <metric>I_b_school</metric>
+        <metric>I_b_track</metric>
+        <metric>I_b_weighted</metric>
+        <metric>convergence-type</metric>
+        <metric>share-out-of-catchment</metric>
+        <metric>share-out-of-catchment-black</metric>
+        <metric>share-out-of-catchment-white</metric>
+      </metrics>
+      <constants>
+        <enumeratedValueSet variable="J">
+          <value value="9"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="N">
+          <value value="1800"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="S_b">
+          <value value="0.27"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y_sd">
+          <value value="0.09"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="delta">
+          <value value="-0.6"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="nu">
+          <value value="1"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="alpha">
+          <value value="0.7"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="y">
+          <value value="0.17"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="lambda">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="omega">
+          <value value="0.75"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="V">
+          <value value="0.2"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="T">
+          <value value="0.74"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="theta">
+          <value value="0.4"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="beta">
+          <value value="&quot;tracking (heterogeneous y)&quot;"></value>
+        </enumeratedValueSet>
+        <enumeratedValueSet variable="kappa">
+          <value value="0.5"></value>
+        </enumeratedValueSet>
+      </constants>
+    </experiment>
+  </experiments>
+</model>

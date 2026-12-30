@@ -1,0 +1,7 @@
+regime,group,mean,p25,p75
+no-tracking model,All agents,11.52,11.06,12.28
+no-tracking model,Black agents,42.67,40.95,45.47
+no-tracking model,White agents,0,0,0
+tracking model,All agents,10.92,9.39,12
+tracking model,Black agents,40.45,34.77,44.44
+tracking model,White agents,0,0,0

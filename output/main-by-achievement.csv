@@ -1,0 +1,13 @@
+group,outcome,no-tracking model,tracking model
+bottom 80%,dissimilarity (school),0.452,0.423
+bottom 80%,dissimilarity (track),0.452,0.433
+bottom 80%,dissimilarity (weighted),0.452,0.43
+bottom 80%,isolation (school),0.447,0.438
+bottom 80%,isolation (track),0.447,0.442
+bottom 80%,isolation (weighted),0.447,0.441
+top 20%,dissimilarity (school),0.458,0.671
+top 20%,dissimilarity (track),0.458,0.689
+top 20%,dissimilarity (weighted),0.458,0.685
+top 20%,isolation (school),0.225,0.361
+top 20%,isolation (track),0.225,0.383
+top 20%,isolation (weighted),0.225,0.377

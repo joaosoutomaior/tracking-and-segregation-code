@@ -1,0 +1,5 @@
+regime,convergence.type,n,pct
+no-tracking model,full-equilibrium,1,0.2
+no-tracking model,quasi-equilibrium,499,99.8
+tracking model,max-iterations,126,25.2
+tracking model,quasi-equilibrium,374,74.8
